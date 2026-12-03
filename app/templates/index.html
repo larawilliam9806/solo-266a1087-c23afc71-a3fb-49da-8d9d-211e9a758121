@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>随机续写 · 抽样回查</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+<header>
+  <h1>随机续写 · 抽样回查</h1>
+  <p class="sub">
+    内置固定权重 RNN 小模型（词表大小 {{ vocab_size }}）· NumPy 推理 ·
+    每轮一次合批前向 · 同种子单跑/混跑逐位一致
+  </p>
+</header>
+
+<main>
+  <section class="card">
+    <h2>新建会话</h2>
+    <form id="create-form">
+      <label>提示 token（逗号分隔，取值 0–{{ vocab_size - 1 }}）
+        <input id="prompt" name="prompt" value="3, 7, 11" required />
+      </label>
+      <label>随机种子
+        <input id="seed" name="seed" type="number" step="1" value="42" required />
+      </label>
+      <label>续写长度（1–{{ max_length }}）
+        <input id="length" name="length" type="number" min="1" max="{{ max_length }}" value="6" required />
+      </label>
+      <button type="submit">创建会话</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>推进</h2>
+    <p class="hint">每点击一次，所有未完成会话各生成一个 token，整轮只做一次合批前向。中途可继续新建会话加入下一轮。</p>
+    <div class="row">
+      <button id="advance-btn" type="button">推进一轮</button>
+      <span id="advance-info" class="hint"></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>会话列表</h2>
+    <div id="sessions"></div>
+  </section>
+
+  <section class="card" id="inspector-card" hidden>
+    <h2>位置回查 <span id="inspector-title" class="hint"></span></h2>
+    <div id="inspector"></div>
+  </section>
+</main>
+
+<footer class="hint">
+  数据仅保存在服务进程内存中；重启即清空。
+</footer>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
