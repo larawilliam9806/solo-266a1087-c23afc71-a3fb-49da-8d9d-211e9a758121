@@ -3,15 +3,16 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>随机续写 · 抽样回查</title>
+  <title>随机续写 · 抽样回查 · 概率阈值待选</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
 </head>
 <body>
 <header>
-  <h1>随机续写 · 抽样回查</h1>
+  <h1>随机续写 · 抽样回查 · 概率阈值待选</h1>
   <p class="sub">
     内置固定权重 RNN 小模型（词表大小 {{ vocab_size }}）· NumPy 推理 ·
-    每轮一次合批前向 · 同种子单跑/混跑逐位一致
+    每轮一次合批前向 · 同种子单跑/混跑逐位一致 ·
+    最高候选概率低于阈值时停在待选，由工程师确认
   </p>
 </header>
 
@@ -28,17 +29,33 @@
       <label>续写长度（1–{{ max_length }}）
         <input id="length" name="length" type="number" min="1" max="{{ max_length }}" value="6" required />
       </label>
+      <label>概率阈值（可留空 = 不设阈值；0–1）
+        <input id="threshold" name="threshold" type="number" step="0.001" min="0" max="1"
+               placeholder="如 0.14" />
+      </label>
       <button type="submit">创建会话</button>
     </form>
+    <p class="hint">
+      阈值含义：下一步候选分布里的最高概率 <b>严格低于</b> 阈值时，该会话停在待选状态，
+      不自动抽样；最高概率不低于阈值时照常自动抽样。留空表示从不待选。
+    </p>
   </section>
 
   <section class="card">
     <h2>推进</h2>
-    <p class="hint">每点击一次，所有未完成会话各生成一个 token，整轮只做一次合批前向。中途可继续新建会话加入下一轮。</p>
+    <p class="hint">
+      每点击一次，所有未完成且不在待选的会话各处理一个 token，整轮只做一次合批前向；
+      停在待选的会话跳过本轮，不参与合批。中途可继续新建会话加入下一轮。
+    </p>
     <div class="row">
       <button id="advance-btn" type="button">推进一轮</button>
       <span id="advance-info" class="hint"></span>
     </div>
+  </section>
+
+  <section class="card" id="pending-card">
+    <h2>待选位置 <span class="hint">跨请求查看/确认；服务最多暂存一个前向结果</span></h2>
+    <div id="pending-list"></div>
   </section>
 
   <section class="card">

@@ -10,6 +10,11 @@
      每轮只发生一次合批前向（批量大小随会话数变化）。
   5. 回查：已输出位置可查全量候选概率/抽样值/选中 token，未输出位置为 pending。
   6. Flask HTTP API 端到端冒烟。
+  7. 概率阈值：最高候选概率低于阈值时停在待选，保留输出与随机数进度；
+     手选不消耗随机数，位置回查标明选择方式，后续从实际选出的 token 继续。
+  8. 两个断点并存；跨请求最多暂存一个前向结果，全部待选位置仍可查看/确认。
+  9. 确认只作用于当时看到的待选位置；重复/过期确认返回冲突。
+ 10. 重算前向失败后待选位置保持原样，可在原位置重试。
 """
 
 from __future__ import annotations
@@ -19,7 +24,13 @@ import unittest
 import numpy as np
 
 from app.model import MODEL, VOCAB_SIZE, TinyRNNLM
-from app.store import SessionStore, sample_token
+from app.store import (
+    PendingConflict,
+    SessionStore,
+    StoreError,
+    ForwardUnavailable,
+    sample_token,
+)
 
 
 def _gen_records(store: SessionStore, sid: str) -> list[dict]:
@@ -29,6 +40,13 @@ def _gen_records(store: SessionStore, sid: str) -> list[dict]:
 
 def _all_records(store: SessionStore, sid: str) -> list[dict]:
     return [r.to_json() for r in store.get(sid).records]
+
+
+def _rng_equal(a, b) -> bool:
+    return all(
+        np.array_equal(x, y) if isinstance(x, np.ndarray) else x == y
+        for x, y in zip(a, b)
+    )
 
 
 class ModelDeterminismTests(unittest.TestCase):
@@ -252,6 +270,324 @@ class ApiSmokeTests(unittest.TestCase):
         batches = self.client.get("/api/batches")
         self.assertEqual(len(batches.get_json()["batches"]), 3)
         self.assertTrue(all(b["batch_size"] == 1 for b in batches.get_json()["batches"]))
+
+
+class ThresholdPendingTests(unittest.TestCase):
+    """概率阈值触发的待选状态。"""
+
+    def setUp(self):
+        # 阈值 0.16 时，下面两条会话在位置 3 都会待选（最高概率约 0.14–0.15）。
+        self.store = SessionStore()
+
+    def _two_waiting(self) -> tuple[str, str]:
+        a = self.store.create_session([3, 7, 11], 42, 4, threshold=0.16).sid
+        b = self.store.create_session([1, 2, 3], 42, 4, threshold=0.16).sid
+        result = self.store.advance()
+        self.assertEqual(result["batch_size"], 2)
+        self.assertEqual(result["advanced"], 0)
+        self.assertEqual(len(result["pending"]), 2)
+        return a, b
+
+    def test_pause_keeps_state_and_rng_and_skips_batching(self):
+        a, _ = self._two_waiting()
+        session = self.store.get(a)
+        # 停在进入这一步之前：位置、最后 token、隐状态与随机数进度都没变。
+        self.assertEqual(session.next_position, 3)
+        self.assertEqual(session.last_token, 11)
+        self.assertEqual(len(session.records), 3)
+        self.assertTrue(session.is_waiting)
+
+        rng_before = session.rng.get_state()
+
+        # 两条都在待选：本轮没有可合批的会话，被跳过而不是空转前向。
+        result = self.store.advance()
+        self.assertEqual(result["batch_size"], 0)
+        self.assertEqual(result["advanced"], 0)
+        self.assertEqual(sorted(result["skipped_waiting"]), sorted([a, self.store.list_sessions()[1].sid]))
+        self.assertTrue(_rng_equal(rng_before, session.rng.get_state()))
+
+    def test_manual_choice_does_not_consume_rng_and_marks_rule(self):
+        a, _ = self._two_waiting()
+        session = self.store.get(a)
+        step = session.pending
+        rng_before = session.rng.get_state()
+        token = 5
+
+        result = self.store.resolve_pending(step.pending_id, "manual", token)
+        self.assertEqual(result["record"]["rule"], "manual")
+        self.assertEqual(result["record"]["token"], token)
+        self.assertIsNone(result["record"]["sample"])
+        self.assertIsNone(result["record"]["chosen"])
+        self.assertEqual(result["session"]["generated"], 1)
+        # 手选不消耗随机数。
+        self.assertTrue(_rng_equal(rng_before, session.rng.get_state()))
+        # 位置回查标明选择方式，后续从实际选出的 token 继续。
+        info = self.store.inspect_position(a, 3)
+        self.assertEqual(info["status"], "ready")
+        self.assertEqual(info["rule"], "manual")
+        self.assertEqual(info["token"], token)
+        self.assertEqual(session.last_token, token)
+        self.assertEqual(session.next_position, 4)
+
+    def test_sample_choice_matches_uninterrupted_run(self):
+        """阈值待选后“按原规则抽样确认”，轨迹应与不设阈值一口气跑完逐位一致。"""
+        length = 6
+        gated = SessionStore()
+        sid = gated.create_session([3, 7, 11], 42, length, threshold=0.16).sid
+        for _ in range(20):
+            if gated.get(sid).is_done:
+                break
+            result = gated.advance()
+            for step in result["pending"]:
+                gated.resolve_pending(step["pending_id"], "sample")
+        self.assertTrue(gated.get(sid).is_done)
+
+        ref = SessionStore()
+        ref_sid = ref.create_session([3, 7, 11], 42, length).sid
+        for _ in range(length):
+            ref.advance()
+
+        a = [r for r in _all_records(gated, sid) if r["kind"] == "generated"]
+        b = [r for r in _all_records(ref, ref_sid) if r["kind"] == "generated"]
+        self.assertEqual(len(a), len(b))
+        for ra, rb in zip(a, b):
+            self.assertEqual(ra["token"], rb["token"])
+            self.assertEqual(ra["sample"], rb["sample"])
+            self.assertEqual(ra["rule"], "sample")
+            np.testing.assert_array_equal(np.asarray(ra["probs"]), np.asarray(rb["probs"]))
+
+    def test_both_pendings_visible_only_one_cached_forward(self):
+        a, b = self._two_waiting()
+        items = self.store.list_pending()
+        self.assertEqual(len(items), 2)
+        # 跨请求最多暂存一个前向结果。
+        self.assertEqual(sum(1 for x in items if x["cached"]), 1)
+        # 全部待选位置仍可查看：一个命中缓存，另一个按当时状态重算。
+        seen_cache = set()
+        for item in items:
+            info = self.store.inspect_pending(item["pending_id"])
+            self.assertEqual(len(info["probs"]), VOCAB_SIZE)
+            self.assertAlmostEqual(sum(info["probs"]), 1.0, places=12)
+            seen_cache.add(info["used_cache"])
+            self.assertLessEqual(info["top_prob"], item["threshold"])
+        self.assertEqual(seen_cache, {True, False})
+        # 缓存里的那个确认时不需要重算；另一个确认时会重算，但结果一致。
+        for item in items:
+            if item["cached"]:
+                res = self.store.resolve_pending(item["pending_id"], "manual", 1)
+                self.assertTrue(res["used_cache"])
+                self.assertFalse(res["recomputed"])
+            else:
+                res = self.store.resolve_pending(item["pending_id"], "manual", 2)
+                self.assertFalse(res["used_cache"])
+                self.assertTrue(res["recomputed"])
+                self.assertGreaterEqual(res["record"]["probs"][0], 0.0)
+        # 两条断点都解决后，下一轮重新合批。
+        result = self.store.advance()
+        self.assertEqual(result["batch_size"], 2)
+        self.assertEqual(result["skipped_waiting"], [])
+
+    def test_confirm_binds_to_seen_position_and_conflicts(self):
+        a, _ = self._two_waiting()
+        session = self.store.get(a)
+        first = session.pending.pending_id
+        self.store.resolve_pending(first, "manual", 3)
+
+        # 同会话后来的待选位置：确认第一次的 pid 不能作用到它。
+        self.store.advance()
+        second_step = self.store.get(a).pending
+        self.assertIsNotNone(second_step, "阈值应让同会话的新位置再次待选")
+        with self.assertRaises(PendingConflict):
+            self.store.resolve_pending(first, "manual", 7)
+        self.assertEqual(self.store.get(a).pending.pending_id, second_step.pending_id)
+        self.assertNotEqual(second_step.pending_id, first)
+
+        # 确认第二个后可继续推进。
+        self.store.resolve_pending(second_step.pending_id, "sample")
+        # 已确认位置的重复确认 → 冲突（即使此时可能已出现新的待选位置）。
+        with self.assertRaises(PendingConflict):
+            self.store.resolve_pending(second_step.pending_id, "sample")
+        # 形如待选编号但从未存在过的 pid 也按过期处理。
+        with self.assertRaises(PendingConflict):
+            self.store.resolve_pending("pnd-000000000000", "manual", 0)
+        # 格式不符的未知 pid 仍按 404 处理。
+        with self.assertRaises(KeyError):
+            self.store.resolve_pending("nope", "manual", 0)
+
+    def test_validation_and_non_gated_sessions(self):
+        # 阈值合并到会话外：超过阈值的会话照常抽样，不受影响。
+        store = SessionStore()
+        a = store.create_session([3, 7, 11], 42, 2).sid
+        b = store.create_session([1, 2, 3], 42, 2, threshold=0.14).sid
+        result = store.advance()
+        self.assertEqual(result["batch_size"], 2)
+        self.assertEqual(result["advanced"], 1)
+        self.assertEqual(len(result["pending"]), 1)
+        self.assertEqual(store.get(a).records[-1].rule, "sample")
+        self.assertTrue(store.get(b).is_waiting)
+
+        # 参数校验：手选越界、sample 模式带 token、非法 mode 都不改变状态。
+        pid = store.get(b).pending.pending_id
+        for kwargs in (
+            {"mode": "manual", "token": VOCAB_SIZE},
+            {"mode": "manual", "token": -1},
+            {"mode": "manual"},
+            {"mode": "sample", "token": 1},
+            {"mode": "bogus"},
+        ):
+            with self.assertRaises(ValueError):
+                store.resolve_pending(pid, **kwargs)
+        self.assertEqual(store.get(b).pending.pending_id, pid)
+
+    def test_reforward_failure_keeps_pending_and_retries(self):
+        a, _ = self._two_waiting()
+        # a 的待选位置没有缓存（缓存被后一条会话占用）。
+        items = self.store.list_pending()
+        target = next(x for x in items if x["sid"] == a)
+        self.assertFalse(target["cached"])
+        pid = target["pending_id"]
+
+        self.store.forward_fail_remaining = 1
+        with self.assertRaises(ForwardUnavailable):
+            self.store.inspect_pending(pid)
+        # 待选位置原样保留，可查看。
+        self.assertIsNotNone(self.store.get(a).pending)
+        self.assertEqual(self.store.get(a).pending.pending_id, pid)
+
+        # 在原位置重试查看：成功。
+        info = self.store.inspect_pending(pid)
+        self.assertTrue(info["recomputed"])
+        self.assertEqual(info["reforward_count"], 1)
+
+        # 确认时重算失败：没消耗随机数、没写记录、位置仍待选。
+        rng_before = self.store.get(a).rng.get_state()
+        before_positions = self.store.get(a).next_position
+        self.store.forward_fail_remaining = 1
+        with self.assertRaises(ForwardUnavailable):
+            self.store.resolve_pending(pid, "sample")
+        self.assertTrue(_rng_equal(rng_before, self.store.get(a).rng.get_state()))
+        self.assertEqual(self.store.get(a).next_position, before_positions)
+        self.assertEqual(self.store.get(a).pending.pending_id, pid)
+
+        # 原位置重试确认：成功，后续从选出的 token 继续。
+        res = self.store.resolve_pending(pid, "sample")
+        self.assertEqual(res["record"]["rule"], "sample")
+        self.assertEqual(res["session"]["next_position"], before_positions + 1)
+        self.assertEqual(self.store.get(a).last_token, res["record"]["token"])
+
+
+class ThresholdApiTests(unittest.TestCase):
+    def setUp(self):
+        from app import app
+        from app.store import STORE
+
+        STORE.reset()
+        app.config["TESTING"] = True
+        self.client = app.test_client()
+
+    def test_http_threshold_flow_and_conflicts(self):
+        resp = self.client.post(
+            "/api/sessions",
+            json={"prompt": [3, 7, 11], "seed": 42, "length": 3, "threshold": 0.16},
+        )
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(resp.get_json()["threshold"], 0.16)
+
+        # 阈值参数校验。
+        bad = self.client.post(
+            "/api/sessions",
+            json={"prompt": [1], "seed": 1, "length": 2, "threshold": 1.5},
+        )
+        self.assertEqual(bad.status_code, 400)
+        bad2 = self.client.post(
+            "/api/sessions",
+            json={"prompt": [1], "seed": 1, "length": 2, "threshold": "x"},
+        )
+        self.assertEqual(bad2.status_code, 400)
+
+        adv = self.client.post("/api/advance", json={})
+        body = adv.get_json()
+        self.assertEqual(body["batch_size"], 1)
+        self.assertEqual(body["advanced"], 0)
+        pid = body["pending"][0]["pending_id"]
+
+        waiting = self.client.get("/api/sessions/{0}/positions/3".format(resp.get_json()["sid"]))
+        self.assertEqual(waiting.get_json()["status"], "waiting")
+
+        view = self.client.get(f"/api/pending/{pid}")
+        self.assertEqual(view.status_code, 200)
+        data = view.get_json()
+        self.assertTrue(data["used_cache"])
+        self.assertFalse(data["recomputed"])
+
+        manual = self.client.post(
+            f"/api/pending/{pid}/resolve", json={"mode": "manual", "token": 4}
+        )
+        self.assertEqual(manual.status_code, 200)
+        rec = manual.get_json()["record"]
+        self.assertEqual((rec["rule"], rec["token"]), ("manual", 4))
+
+        # 重复确认 → 409。
+        again = self.client.post(
+            f"/api/pending/{pid}/resolve", json={"mode": "sample"}
+        )
+        self.assertEqual(again.status_code, 409)
+        self.assertEqual(again.get_json()["status"], "conflict")
+
+        # 不存在的待选编号 → 409（过期）。
+        expired = self.client.post(
+            "/api/pending/pnd-000000000000/resolve", json={"mode": "manual", "token": 0}
+        )
+        self.assertEqual(expired.status_code, 409)
+
+    def test_http_forward_failure_recovery(self):
+        resp = self.client.post(
+            "/api/sessions",
+            json={"prompt": [3, 7, 11], "seed": 42, "length": 3, "threshold": 0.16},
+        )
+        sid = resp.get_json()["sid"]
+        self.client.post("/api/advance", json={})
+        from app.store import STORE
+
+        pid = STORE.list_pending()[0]["pending_id"]
+
+        # 测试开关未开时不可注入故障。
+        blocked = self.client.post("/api/_test/forward-fail", json={"count": 1})
+        self.assertEqual(blocked.status_code, 403)
+
+        # 缓存被强制丢掉后，查看改用重算路径；注入失败 → 503，位置保留。
+        STORE.forward_fail_remaining = 1
+        failed = self.client.get(f"/api/pending/{pid}?recompute=1")
+        self.assertEqual(failed.status_code, 503)
+        self.assertTrue(failed.get_json()["retryable"])
+        still = self.client.get(f"/api/sessions/{sid}")
+        self.assertEqual(still.get_json()["pending"]["pending_id"], pid)
+
+        # 原位置重试成功（强制重算，因此确实重算了前向）。
+        ok = self.client.get(f"/api/pending/{pid}?recompute=1")
+        self.assertEqual(ok.status_code, 200)
+        self.assertTrue(ok.get_json()["recomputed"])
+
+        # 强制重算会丢弃缓存；确认时的重算失败 → 503，仍待选；重试后成功。
+        stale = self.client.get(f"/api/pending/{pid}?recompute=1")
+        self.assertEqual(stale.status_code, 200)
+        STORE.forward_fail_remaining = 1
+        failed2 = self.client.post(
+            f"/api/pending/{pid}/resolve", json={"mode": "manual", "token": 2}
+        )
+        self.assertEqual(failed2.status_code, 503)
+        self.assertEqual(self.client.get(f"/api/sessions/{sid}").get_json()["pending"]["pending_id"], pid)
+        ok2 = self.client.post(f"/api/pending/{pid}/resolve", json={"mode": "manual", "token": 2})
+        self.assertEqual(ok2.status_code, 200)
+        self.assertTrue(ok2.get_json()["recomputed"])
+        STORE.reset()
+
+    def test_http_index_and_pages(self):
+        page = self.client.get("/")
+        self.assertEqual(page.status_code, 200)
+        html = page.get_data(as_text=True)
+        self.assertIn("概率阈值", html)
+        self.assertIn("待选位置", html)
 
 
 if __name__ == "__main__":
